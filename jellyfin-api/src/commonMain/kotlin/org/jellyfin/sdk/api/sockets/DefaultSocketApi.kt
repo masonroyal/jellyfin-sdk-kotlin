@@ -2,6 +2,7 @@ package org.jellyfin.sdk.api.sockets
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -12,6 +13,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.WhileSubscribed
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.filter
@@ -20,7 +22,6 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onEach
-import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -142,8 +143,21 @@ public class DefaultSocketApi(
 	 * Internal message flow. This implements most of the behavior for connecting, reconnecting, keep alive messages and
 	 * stopping the actual connection.
 	 */
-	private val messages: SharedFlow<OutboundWebSocketMessage> = socketConnection
-		.state
+	private val messages: SharedFlow<OutboundWebSocketMessage> = channelFlow<SocketConnectionState> {
+		// Collect received messages before connecting so the first message from the server is never missed
+		launch(start = CoroutineStart.UNDISPATCHED) {
+			socketConnection.messages.collect { message -> send(SocketConnectionState.Message(message)) }
+		}
+
+		reconnect()
+
+		// Only connection changes are read from the state, message contents come from the messages flow above
+		launch {
+			socketConnection.state
+				.filter { connectionState -> connectionState !is SocketConnectionState.Message }
+				.collect { connectionState -> send(connectionState) }
+		}
+	}
 		.onEach { connectionState ->
 			// Cancel keep alive messaging when connection dropped
 			if (connectionState is SocketConnectionState.Disconnected) keepAliveTicker?.cancel()
@@ -189,7 +203,6 @@ public class DefaultSocketApi(
 				else -> true
 			}
 		}
-		.onStart { reconnect() }
 		.onCompletion {
 			keepAliveTicker?.cancel()
 			socketConnection.disconnect()
