@@ -36,7 +36,11 @@ public class OkHttpSocketConnection(
 		private const val MESSAGE_BUFFER_CAPACITY = 1024
 	}
 
+	// Guards webSocket, activeListener and every state change made by a listener. OkHttp calls listeners after releasing
+	// its own locks, so holding this lock while calling into OkHttp cannot deadlock.
+	private val lock = Any()
 	private var webSocket: WebSocket? = null
+	private var activeListener: ConnectionListener? = null
 	private val _state = MutableStateFlow<SocketConnectionState>(SocketConnectionState.Disconnected())
 	public override val state: StateFlow<SocketConnectionState> = _state.asStateFlow()
 	private val _messages = MutableSharedFlow<String>(extraBufferCapacity = MESSAGE_BUFFER_CAPACITY)
@@ -48,10 +52,14 @@ public class OkHttpSocketConnection(
 	 */
 	public override val messages: Flow<String> = _messages.asSharedFlow()
 
-	// The WebSocket that was cancelled because the message buffer was full
-	private var overflowedWebSocket: WebSocket? = null
+	/**
+	 * Listener for a single WebSocket. Once [connect] opens a newer WebSocket, events from this one are ignored so they
+	 * can't change the state or messages of the newer connection.
+	 */
+	private inner class ConnectionListener : WebSocketListener() {
+		// Set when the WebSocket closed, failed or was cancelled because the message buffer was full. Guarded by lock.
+		private var finished = false
 
-	private val listener = object : WebSocketListener() {
 		override fun onOpen(webSocket: WebSocket, response: Response) {
 			logger.debug { "WebSocket has opened" }
 		}
@@ -59,20 +67,23 @@ public class OkHttpSocketConnection(
 		override fun onMessage(webSocket: WebSocket, text: String) {
 			logger.debug { "Receiving (raw) message $text" }
 
-			// OkHttp keeps delivering messages it already read after a cancel. Drop them, so subscribers never receive
-			// messages with a missing one in between.
-			if (webSocket === overflowedWebSocket) return
+			synchronized(lock) {
+				// OkHttp keeps delivering messages it already read after a failure or cancel. Drop them, so subscribers
+				// never receive messages with a missing one in between and the state stays disconnected.
+				if (activeListener !== this || finished) return
 
-			// OkHttp calls this function for one message at a time, so emitting here keeps the received order
-			if (!_messages.tryEmit(text)) {
-				// A subscriber stopped processing messages. Fail the connection instead of buffering without limit.
-				logger.warn { "Message buffer is full, closing the WebSocket" }
-				overflowedWebSocket = webSocket
-				webSocket.cancel()
-				return
+				// OkHttp calls this function for one message at a time, so emitting here keeps the received order
+				if (!_messages.tryEmit(text)) {
+					// A subscriber stopped processing messages. Fail the connection instead of buffering without limit.
+					logger.warn { "Message buffer is full, closing the WebSocket" }
+					finished = true
+					webSocket.cancel()
+					return
+				}
+
+				// A subscriber resumed by the emit above may have called connect on this thread
+				if (activeListener === this) _state.value = SocketConnectionState.Message(text)
 			}
-
-			_state.value = SocketConnectionState.Message(text)
 		}
 
 		override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -82,17 +93,29 @@ public class OkHttpSocketConnection(
 		@Suppress("PARAMETER_NAME_CHANGED_ON_OVERRIDE")
 		override fun onClosed(closedWebSocket: WebSocket, code: Int, reason: String) {
 			logger.debug { "WebSocket has closed, code=$code, reason=$reason" }
-			_state.value = SocketConnectionState.Disconnected()
 
-			if (webSocket == closedWebSocket) webSocket = null
+			synchronized(lock) {
+				if (activeListener !== this) return
+
+				finished = true
+				_state.value = SocketConnectionState.Disconnected()
+
+				if (webSocket == closedWebSocket) webSocket = null
+			}
 		}
 
 		@Suppress("PARAMETER_NAME_CHANGED_ON_OVERRIDE")
 		override fun onFailure(failedWebSocket: WebSocket, t: Throwable, response: Response?) {
 			logger.warn(t) { "WebSocket has failed" }
-			_state.value = SocketConnectionState.Disconnected(t)
 
-			if (webSocket == failedWebSocket) webSocket = null
+			synchronized(lock) {
+				if (activeListener !== this) return
+
+				finished = true
+				_state.value = SocketConnectionState.Disconnected(t)
+
+				if (webSocket == failedWebSocket) webSocket = null
+			}
 		}
 	}
 
@@ -105,8 +128,6 @@ public class OkHttpSocketConnection(
 		accessToken: String,
 		languages: List<String>,
 	): Boolean {
-		if (webSocket != null) disconnect()
-
 		val request = Request.Builder().apply {
 			url(url)
 			val authorization = AuthorizationHeaderBuilder.buildHeader(
@@ -121,9 +142,26 @@ public class OkHttpSocketConnection(
 			if (languages.isNotEmpty()) header("Accept-Language", languages.joinToString(","))
 		}.build()
 
-		_state.value = SocketConnectionState.Connecting
+		// From here on, events from the previous WebSocket are ignored
+		val listener = ConnectionListener()
+		val previousWebSocket = synchronized(lock) {
+			activeListener = listener
+			_state.value = SocketConnectionState.Connecting
+			webSocket.also { webSocket = null }
+		}
+
+		if (previousWebSocket != null) {
+			logger.info { "Disconnecting" }
+			previousWebSocket.close(CLOSE_REASON_NORMAL, null)
+		}
+
 		logger.info { "Connecting to $url" }
-		webSocket = client.newWebSocket(request, listener)
+		val newWebSocket = client.newWebSocket(request, listener)
+		synchronized(lock) {
+			// Another connect call may have replaced this connection while it was being created
+			if (activeListener === listener) webSocket = newWebSocket
+			else newWebSocket.cancel()
+		}
 
 		// Wait until the first non-connect message and check if it is not disconnected
 		// to ensure we have a valid connection
@@ -133,7 +171,7 @@ public class OkHttpSocketConnection(
 	override suspend fun send(message: String): Boolean {
 		logger.debug { "Sending (raw) message $message" }
 
-		val ws = webSocket
+		val ws = synchronized(lock) { webSocket }
 
 		// No existing socket
 		if (ws == null) {
@@ -148,10 +186,9 @@ public class OkHttpSocketConnection(
 	}
 
 	override suspend fun disconnect() {
-		if (webSocket != null) {
-			logger.info { "Disconnecting" }
-			webSocket?.close(CLOSE_REASON_NORMAL, null)
-			webSocket = null
-		}
+		val ws = synchronized(lock) { webSocket.also { webSocket = null } } ?: return
+
+		logger.info { "Disconnecting" }
+		ws.close(CLOSE_REASON_NORMAL, null)
 	}
 }
