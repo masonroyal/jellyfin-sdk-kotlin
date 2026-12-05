@@ -2,11 +2,13 @@ package org.jellyfin.sdk.api.okhttp
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 import okhttp3.OkHttp
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -21,15 +23,33 @@ private val logger = KotlinLogging.logger {}
 
 public class OkHttpSocketConnection(
 	private val client: OkHttpClient,
+	// Not used, kept so existing callers of this public constructor still compile
+	@Suppress("UNUSED_PARAMETER", "UnusedPrivateProperty")
 	scope: CoroutineScope,
 ) : SocketConnection {
 	private companion object {
 		private const val CLOSE_REASON_NORMAL = 1000
+
+		/**
+		 * Amount of received messages kept for subscribers that have not processed them yet.
+		 */
+		private const val MESSAGE_BUFFER_CAPACITY = 1024
 	}
 
 	private var webSocket: WebSocket? = null
 	private val _state = MutableStateFlow<SocketConnectionState>(SocketConnectionState.Disconnected())
 	public override val state: StateFlow<SocketConnectionState> = _state.asStateFlow()
+	private val _messages = MutableSharedFlow<String>(extraBufferCapacity = MESSAGE_BUFFER_CAPACITY)
+
+	/**
+	 * Text messages received on the connection, in the order they arrived. A limited amount of messages is kept for
+	 * subscribers that have not processed them yet. When more messages arrive the connection fails, so messages are
+	 * never skipped without the [state] showing an error.
+	 */
+	public override val messages: Flow<String> = _messages.asSharedFlow()
+
+	// The WebSocket that was cancelled because the message buffer was full
+	private var overflowedWebSocket: WebSocket? = null
 
 	private val listener = object : WebSocketListener() {
 		override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -39,9 +59,20 @@ public class OkHttpSocketConnection(
 		override fun onMessage(webSocket: WebSocket, text: String) {
 			logger.debug { "Receiving (raw) message $text" }
 
-			scope.launch {
-				_state.value = SocketConnectionState.Message(text)
+			// OkHttp keeps delivering messages it already read after a cancel. Drop them, so subscribers never receive
+			// messages with a missing one in between.
+			if (webSocket === overflowedWebSocket) return
+
+			// OkHttp calls this function for one message at a time, so emitting here keeps the received order
+			if (!_messages.tryEmit(text)) {
+				// A subscriber stopped processing messages. Fail the connection instead of buffering without limit.
+				logger.warn { "Message buffer is full, closing the WebSocket" }
+				overflowedWebSocket = webSocket
+				webSocket.cancel()
+				return
 			}
+
+			_state.value = SocketConnectionState.Message(text)
 		}
 
 		override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {

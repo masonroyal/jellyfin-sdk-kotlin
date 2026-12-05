@@ -1,4 +1,5 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
 plugins {
 	alias(libs.plugins.kotlin.multiplatform)
@@ -50,6 +51,7 @@ kotlin {
 			dependencies {
 				implementation(libs.slf4j.simple)
 				implementation(libs.kotest.runner.junit5)
+				implementation(libs.okhttp.mockwebserver3)
 			}
 		}
 	}
@@ -74,3 +76,6 @@ dependencies.signature(libs.gummybears.api19) {
 	}
 }
 
+tasks.named<KotlinCompile>("compileTestKotlinJvm") {
+	compilerOptions.jvmTarget = JvmTarget.JVM_11
+}
